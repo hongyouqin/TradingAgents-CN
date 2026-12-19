@@ -451,6 +451,7 @@ class ConfigManager:
         
         # 模型映射：旧模型名 -> 新模型名
         model_mapping = {
+            "deepseek_flash": "deepseek-chat",
             "deepseek-v4-flash": "deepseek-chat",
             "deepseek-v4-pro": "deepseek-reasoner",
         }

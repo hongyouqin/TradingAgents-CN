@@ -56,6 +56,10 @@ class ChatDeepSeek(ChatOpenAI):
             **kwargs: 其他参数
         """
         
+        # 前端和系统配置使用稳定别名，发给 DeepSeek API 时映射到实际模型 ID。
+        if model == "deepseek_flash":
+            model = "deepseek-v4-flash"
+
         # 检查是否使用了即将弃用的模型
         deprecated_models = ["deepseek-chat", "deepseek-reasoner"]
         if model in deprecated_models:

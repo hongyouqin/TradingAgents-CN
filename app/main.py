@@ -28,7 +28,6 @@ from app.routers import multi_market_stocks as multi_market_stocks_router
 from app.routers import notifications as notifications_router
 from app.routers import websocket_notifications as websocket_notifications_router
 from app.routers import scheduler as scheduler_router
-from app.routers import sector_rotation as sector_rotation_router
 from app.services.compensation_service import compensation_service
 from app.services.basics_sync_service import get_basics_sync_service
 from app.services.memory_state_manager import get_memory_state_manager
@@ -331,6 +330,27 @@ async def lifespan(app: FastAPI):
         croniter = None  # 可选依赖
     try:
         scheduler = AsyncIOScheduler(timezone=settings.TIMEZONE)
+
+        if settings.TET_DAILY_PITCH_SYNC_ENABLED:
+            from app.services.daily_tet_pitch_service import run_daily_tet_pitch_generation
+
+            scheduler.add_job(
+                run_daily_tet_pitch_generation,
+                CronTrigger.from_crontab(
+                    settings.TET_DAILY_PITCH_SYNC_CRON,
+                    timezone=settings.TIMEZONE,
+                ),
+                id="daily_tet_pitch_generation",
+                name="TET 每日推荐榜生成",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            logger.info(
+                "📅 TET 每日推荐榜生成任务已配置: %s (%s)",
+                settings.TET_DAILY_PITCH_SYNC_CRON,
+                settings.TIMEZONE,
+            )
 
         # 使用多数据源同步服务（支持自动切换）
         multi_source_service = MultiSourceBasicsSyncService()
@@ -916,8 +936,6 @@ app.include_router(data_overview_router.hot_router)
 app.include_router(data_overview_router.deal_router)
 app.include_router(data_overview_router.rank_router)
 
-# 板块轮动监测
-app.include_router(sector_rotation_router.router)
 
 # 全市场宽度指标（阿姆氏指标 TRIN）
 app.include_router(market_breadth_router.router)

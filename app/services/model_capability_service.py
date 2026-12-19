@@ -120,6 +120,11 @@ class ModelCapabilityService:
         Returns:
             模型配置字典
         """
+        # 这个固定别名指向官方 Flash 模型，避免旧数据库中的低等级元数据
+        # 将其误判为不支持 4 级研究并自动换成其他模型。
+        if model_name == "deepseek_flash":
+            return DEFAULT_MODEL_CAPABILITIES[model_name]
+
         # 1. 优先从 MongoDB 数据库配置读取（使用同步客户端）
         try:
             from pymongo import MongoClient

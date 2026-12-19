@@ -362,6 +362,7 @@ def _get_default_provider_by_model(model_name: str) -> str:
         'gemini-2.0-flash-thinking-exp': 'google',
 
         # DeepSeek
+        'deepseek_flash': 'deepseek',
         'deepseek-chat': 'deepseek',
         'deepseek-coder': 'deepseek',
         'deepseek-v3.2' : 'deepseek',

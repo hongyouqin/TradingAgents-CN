@@ -1,11 +1,8 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
-from fastapi.responses import JSONResponse
-import pandas as pd
-from typing import List, Dict, Any, Optional
+from fastapi import APIRouter, HTTPException, Query
+from typing import Optional
 from app.core.database import get_mongo_db
 import logging
 from datetime import datetime
-import io
 from pymongo import ASCENDING, DESCENDING
 
 router = APIRouter(prefix="/stock_pitch", tags=["每日股票推荐，来自Trend–Emotion–Timing 策略"])
@@ -46,256 +43,10 @@ async def create_unique_index(
         logger.error(f"创建索引失败: {str(e)}")
         raise HTTPException(status_code=500, detail=f"创建索引失败: {str(e)}")
 
-@router.post(
-    "/import-signals-with-deduplication",
-    summary="导入信号数据（带去重）",
-    description="上传Excel文件，自动去重，避免重复插入相同日期和股票代码的数据"
-)
-async def import_signals_with_deduplication(
-    file: UploadFile = File(..., description="Excel文件（支持.xlsx, .xls格式）"),
-    collection_name: str = Form(DEFAULT_COLLECTION, description="MongoDB集合名称"),
-    limit: int = Form(10, description="返回记录数限制", ge=1, le=1000),
-    deduplication_strategy: str = Form(
-        "update", 
-        description="去重策略: skip(跳过), update(更新), error(报错)",
-        regex="^(skip|update|error)$"
-    ),
-    create_index_if_not_exists: bool = Form(True, description="如果索引不存在则自动创建")
-):
-    """
-    导入信号数据，支持多种去重策略
-    
-    - **deduplication_strategy**: 
-      - skip: 跳过重复数据
-      - update: 更新重复数据
-      - error: 遇到重复报错
-    """
-    try:
-        # 验证文件格式
-        if not file.filename.endswith(('.xlsx', '.xls')):
-            raise HTTPException(status_code=400, detail="文件格式错误，请上传Excel文件（.xlsx或.xls）")
-        
-        # 读取上传的文件内容
-        contents = await file.read()
-        
-        # 使用pandas读取Excel，指定stock_code和date为字符串类型以保留前导0
-        try:
-            df = pd.read_excel(io.BytesIO(contents), dtype={'stock_code': str, 'date': str})
-            logger.info(f"成功读取Excel文件 {file.filename}，共 {len(df)} 条记录")
-        except Exception as e:
-            logger.error(f"读取Excel文件失败: {str(e)}")
-            raise HTTPException(status_code=400, detail=f"Excel文件读取失败: {str(e)}")
-        
-        # 检查必要字段
-        required_fields = ['date', 'buy_signal', 'timing_indicator', 'stock_code']
-        missing_fields = [field for field in required_fields if field not in df.columns]
-        if missing_fields:
-            raise HTTPException(
-                status_code=400, 
-                detail=f"Excel文件缺少必要字段: {', '.join(missing_fields)}"
-            )
-        
-        # 获取MongoDB连接
-        db = get_mongo_db()
-        collection = db[collection_name]
-        
-        # 确保唯一索引存在
-        if create_index_if_not_exists:
-            try:
-                # 检查索引是否存在
-                indexes = await collection.index_information()
-                if 'date_stock_unique' not in indexes:
-                    await collection.create_index(
-                        [("date", ASCENDING), ("stock_code", ASCENDING)],
-                        unique=True,
-                        name="date_stock_unique"
-                    )
-                    logger.info(f"为集合 {collection_name} 创建了唯一索引")
-            except Exception as e:
-                logger.warning(f"创建索引失败，可能已存在: {str(e)}")
-        
-        # 过滤buy_signal为1的数据
-        filtered_df = df[df['buy_signal'] == 1]
-        logger.info(f"过滤后得到 {len(filtered_df)} 条buy_signal=1的记录")
-        
-        if len(filtered_df) == 0:
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "message": "没有找到buy_signal为1的记录",
-                    "imported_count": 0,
-                    "filename": file.filename
-                }
-            )
-        
-        # 按timing_indicator降序排序
-        sorted_df = filtered_df.sort_values(by='timing_indicator', ascending=False)
-        
-        # 取前limit条
-        top_n_df = sorted_df.head(limit)
-        
-        # 转换为字典列表并处理NaN值
-        records = []
-        for _, row in top_n_df.iterrows():
-            record = {}
-            for col in top_n_df.columns:
-                value = row[col]
-                # 处理NaN和特殊类型
-                if pd.isna(value):
-                    record[col] = None
-                elif col == 'stock_code':
-                    # 股票代码始终保持为字符串，确保前导0不丢失
-                    record[col] = str(value).strip()
-                elif col == 'date':
-                    # 日期字段保持为字符串格式
-                    if isinstance(value, str):
-                        record[col] = value
-                    elif isinstance(value, datetime):
-                        record[col] = value.strftime('%Y-%m-%d')
-                    else:
-                        record[col] = str(value)
-                elif isinstance(value, (pd.Timestamp, datetime)):
-                    record[col] = value.strftime('%Y-%m-%d')
-                elif isinstance(value, (pd.Int64Dtype, pd.Float64Dtype)):
-                    record[col] = float(value) if isinstance(value, float) else int(value)
-                else:
-                    record[col] = value
-            records.append(record)
-        
-        # 添加导入时间戳
-        import_time = datetime.now().isoformat()
-        for record in records:
-            record['import_time'] = import_time
-            record['source_file'] = file.filename
-            record['last_updated'] = import_time
-        
-        # 根据去重策略处理数据
-        imported_count = 0
-        skipped_count = 0
-        updated_count = 0
-        error_count = 0
-        duplicates = []
-        
-        if deduplication_strategy == "skip":
-            # 跳过重复数据
-            for record in records:
-                try:
-                    # 检查是否存在
-                    existing = await collection.find_one({
-                        "date": record['date'],
-                        "stock_code": record['stock_code']
-                    })
-                    
-                    if existing:
-                        logger.info(f"跳过重复数据: {record['date']} - {record['stock_code']}")
-                        skipped_count += 1
-                        duplicates.append({
-                            "date": record['date'],
-                            "stock_code": record['stock_code'],
-                            "stock_name": record.get('stock_name')
-                        })
-                    else:
-                        await collection.insert_one(record)
-                        imported_count += 1
-                except Exception as e:
-                    logger.error(f"插入记录失败: {str(e)}")
-                    error_count += 1
-            
-        elif deduplication_strategy == "update":
-            # 更新重复数据
-            for record in records:
-                try:
-                    result = await collection.update_one(
-                        {
-                            "date": record['date'],
-                            "stock_code": record['stock_code']
-                        },
-                        {"$set": record},
-                        upsert=True
-                    )
-                    
-                    if result.upserted_id:
-                        imported_count += 1
-                    elif result.modified_count > 0:
-                        updated_count += 1
-                    else:
-                        skipped_count += 1
-                        
-                except Exception as e:
-                    logger.error(f"更新记录失败: {str(e)}")
-                    error_count += 1
-                    
-        elif deduplication_strategy == "error":
-            # 遇到重复报错
-            try:
-                result = await collection.insert_many(records, ordered=False)
-                imported_count = len(result.inserted_ids)
-            except Exception as e:
-                # 检查是否是唯一索引冲突
-                if "duplicate key error" in str(e):
-                    # 找出重复的记录
-                    for record in records:
-                        existing = await collection.find_one({
-                            "date": record['date'],
-                            "stock_code": record['stock_code']
-                        })
-                        if existing:
-                            duplicates.append({
-                                "date": record['date'],
-                                "stock_code": record['stock_code'],
-                                "stock_name": record.get('stock_name')
-                            })
-                    
-                    error_count = len(duplicates)
-                    
-                    return JSONResponse(
-                        status_code=409,
-                        content={
-                            "message": "发现重复数据",
-                            "error_detail": str(e),
-                            "duplicates": duplicates,
-                            "imported_count": 0,
-                            "duplicate_count": error_count,
-                            "suggestion": "请使用skip或update策略处理重复数据"
-                        }
-                    )
-                else:
-                    raise e
-        
-        # 获取日期分布统计
-        date_counts = {}
-        for record in records:
-            date = record.get('date')
-            if date:
-                date_str = str(date)
-                date_counts[date_str] = date_counts.get(date_str, 0) + 1
-        
-        return {
-            "message": "数据导入成功",
-            "imported_count": imported_count,
-            "updated_count": updated_count,
-            "skipped_count": skipped_count,
-            "error_count": error_count,
-            "collection": collection_name,
-            "filename": file.filename,
-            "deduplication_strategy": deduplication_strategy,
-            "filter_criteria": "buy_signal = 1",
-            "sort_by": "timing_indicator descending",
-            "limit": limit,
-            "date_distribution": date_counts,
-            "duplicates_found": duplicates if duplicates else None
-        }
-            
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"导入过程中发生错误: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"导入失败: {str(e)}")
-
 @router.get(
     "/daily-pitch",
     summary="获取指定日期的股票推荐",
-    description="根据日期查询当日的股票推荐（buy_signal=1），按anchored_trend_score降序排序"
+    description="根据日期查询当日的股票推荐（buy_signal=1），自动生成榜单按TET组合排名返回"
 )
 async def get_daily_pitch(
     date: str = Query(..., description="查询日期 (格式: YYYY-MM-DD，例如: 2026-03-18)"),
@@ -346,8 +97,10 @@ async def get_daily_pitch(
                 "recommendations": []
             }
         
-        # 查询记录，按anchored_trend_score降序排序
-        cursor = collection.find(query).sort("anchored_trend_score", DESCENDING).limit(limit)
+        # 新生成榜单按 TET 组合权重排名；兼容旧导入数据的得分排序。
+        cursor = collection.find(query).sort(
+            [("rank", ASCENDING), ("anchored_trend_score", DESCENDING)]
+        ).limit(limit)
         
         # 转换ObjectId为字符串并格式化返回数据
         recommendations = []
@@ -366,6 +119,9 @@ async def get_daily_pitch(
                 "emotion_index": doc.get("emotion_index"),
                 "combined_trend_score": doc.get("combined_trend_score"),
                 "bench_trend_score": doc.get("bench_trend_score"),
+                "expected_return": doc.get("expected_return"),
+                "hist_volatility": doc.get("hist_volatility"),
+                "action": doc.get("action"),
                 "date": doc.get("date")
             }
             recommendations.append(recommendation)

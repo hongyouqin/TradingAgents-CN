@@ -1570,7 +1570,14 @@ def run_analysis():
 
         # Get final state and decision
         final_state = trace[-1]
-        decision = graph.process_signal(final_state["final_trade_decision"], selections['ticker'])
+        decision = graph.process_signal(
+            final_state["final_trade_decision"],
+            selections['ticker'],
+            simplified_report=final_state.get("simplified_report"),
+            market_report=final_state.get("market_report", ""),
+            sentiment_report=final_state.get("sentiment_report", ""),
+            trade_date=final_state.get("trade_date"),
+        )
 
         ui.show_success("🤖 投资信号处理完成")
 

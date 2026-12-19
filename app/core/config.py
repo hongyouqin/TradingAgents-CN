@@ -366,6 +366,10 @@ class Settings(BaseSettings):
     BAOSTOCK_INIT_BATCH_SIZE: int = Field(default=50, ge=10, le=500, description="初始化批处理大小")
     BAOSTOCK_INIT_AUTO_START: bool = Field(default=False, description="应用启动时自动检查并初始化数据")
 
+    # TET 每日推荐榜
+    TET_DAILY_PITCH_SYNC_ENABLED: bool = Field(default=True, description="自动生成每日 TET 推荐榜")
+    TET_DAILY_PITCH_SYNC_CRON: str = Field(default="30 20 * * 1-5", description="每日 TET 推荐榜生成时间（行情同步后）")
+
     # 数据目录配置
     TRADINGAGENTS_DATA_DIR: str = Field(default="./data")
 

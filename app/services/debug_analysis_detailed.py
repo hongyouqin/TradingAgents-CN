@@ -125,13 +125,13 @@ async def test_direct():
             include_sentiment=True,
             include_risk=True,
             language="zh-CN",
-            quick_analysis_model="deepseek-reasoner",
-            deep_analysis_model="deepseek-reasoner"
+            quick_analysis_model="deepseek-chat",
+            deep_analysis_model="deepseek-chat"
         )
         
         request = SingleAnalysisRequest(
-            symbol="601991",
-            stock_code="601991",
+            symbol="600206",
+            stock_code="600206",
             parameters=parameters
         )
         logger.info(f"✅ 请求创建成功: symbol={request.symbol}")
