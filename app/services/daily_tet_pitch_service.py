@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import os
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional
@@ -9,6 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional
 import numpy as np
 import pandas as pd
 from pymongo import ASCENDING, DESCENDING, UpdateOne
+from pymongo.errors import PyMongoError
 
 from app.core.database import get_mongo_db
 from tradingagents.utils.trend_emotion_timing import ATrendEmotionTiming
@@ -22,6 +24,24 @@ HS300_SYMBOLS = ("000300", "000300.SH", "399300", "399300.SZ", "sh000300")
 HISTORY_LOOKBACK_DAYS = 420
 MIN_HISTORY_BARS = 160
 DEFAULT_TOP_N = 100
+SYMBOL_BATCH_SIZE = 100
+BATCH_RETRY_ATTEMPTS = 3
+SOURCE_PRIORITY = {"tushare": 0, "akshare": 1, "baostock": 2}
+ISO_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+COMPACT_DATE_PATTERN = r"^\d{8}$"
+QUOTE_PROJECTION = {
+    "_id": 0,
+    "symbol": 1,
+    "code": 1,
+    "trade_date": 1,
+    "open": 1,
+    "high": 1,
+    "low": 1,
+    "close": 1,
+    "volume": 1,
+    "vol": 1,
+    "data_source": 1,
+}
 
 
 def _normalize_date(value: Any) -> Optional[str]:
@@ -49,7 +69,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _quotes_pipeline(start_iso: str, start_compact: str, symbol_filter: Optional[Dict[str, Any]] = None) -> List[dict]:
+def _quotes_filter(start_iso: str, start_compact: str, extra: Optional[dict] = None) -> dict:
     clauses: List[dict] = [
         {"period": "daily"},
         {"$or": [{"market": "CN"}, {"market": {"$exists": False}}]},
@@ -60,20 +80,58 @@ def _quotes_pipeline(start_iso: str, start_compact: str, symbol_filter: Optional
             ]
         },
     ]
-    if symbol_filter:
-        clauses.append(symbol_filter)
-    return [
-        {"$match": {"$and": clauses}},
-        {"$sort": {"symbol": ASCENDING, "trade_date": ASCENDING, "updated_at": DESCENDING}},
-        {
-            "$group": {
-                "_id": {"symbol": "$symbol", "trade_date": "$trade_date"},
-                "quote": {"$first": "$$ROOT"},
-            }
-        },
-        {"$replaceRoot": {"newRoot": "$quote"}},
-        {"$sort": {"symbol": ASCENDING, "trade_date": ASCENDING}},
-    ]
+    if extra:
+        clauses.append(extra)
+    return {"$and": clauses}
+
+
+def _source_rank(doc: dict) -> int:
+    return SOURCE_PRIORITY.get(doc.get("data_source"), len(SOURCE_PRIORITY))
+
+
+def _quotes_to_frame(docs: Iterable[dict], benchmark: bool = False) -> pd.DataFrame:
+    rows = []
+    for doc in docs:
+        trade_date = _normalize_date(doc.get("trade_date"))
+        close = _safe_float(doc.get("close"), default=np.nan)
+        if not trade_date or not np.isfinite(close) or close <= 0:
+            continue
+        row = {
+            "trade_date": pd.to_datetime(trade_date),
+            "close": close,
+        }
+        if not benchmark:
+            row.update({
+                "open": _safe_float(doc.get("open"), close),
+                "high": _safe_float(doc.get("high"), close),
+                "low": _safe_float(doc.get("low"), close),
+                "vol": _safe_float(doc.get("volume") or doc.get("vol")),
+            })
+        rows.append(row)
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).drop_duplicates("trade_date").sort_values("trade_date").reset_index(drop=True)
+
+
+def _collect_frames(docs: Iterable[dict]) -> Dict[str, pd.DataFrame]:
+    """Keep one bar per stock and trading day, preferring the higher-priority data source."""
+    buckets: Dict[str, Dict[str, dict]] = {}
+    for doc in docs:
+        code = _normalize_code(doc.get("symbol") or doc.get("code"))
+        trade_date = _normalize_date(doc.get("trade_date"))
+        if not trade_date:
+            continue
+        bucket = buckets.setdefault(code, {})
+        current = bucket.get(trade_date)
+        if current is None or _source_rank(doc) < _source_rank(current):
+            bucket[trade_date] = doc
+
+    frames: Dict[str, pd.DataFrame] = {}
+    for code, bucket in buckets.items():
+        frame = _quotes_to_frame(bucket.values())
+        if not frame.empty:
+            frames[code] = frame
+    return frames
 
 
 class DailyTETPitchService:
@@ -98,21 +156,82 @@ class DailyTETPitchService:
             name="tet_pitch_job_unique",
         )
 
-    async def _load_quotes(self, db, start_date: date) -> List[dict]:
-        start_iso = start_date.isoformat()
-        start_compact = start_date.strftime("%Y%m%d")
-        cursor = db[QUOTES_COLLECTION].aggregate(
-            _quotes_pipeline(start_iso, start_compact),
-            allowDiskUse=True,
-        )
-        return await cursor.to_list(length=None)
+    async def _latest_trade_date(self, db, start_iso: str, start_compact: str) -> Optional[str]:
+        """Find the newest daily bar date without scanning the whole history."""
+        latest: List[str] = []
+        for pattern in (ISO_DATE_PATTERN, COMPACT_DATE_PATTERN):
+            doc = await db[QUOTES_COLLECTION].find_one(
+                _quotes_filter(start_iso, start_compact, {"trade_date": {"$regex": pattern}}),
+                {"_id": 0, "trade_date": 1},
+                sort=[("trade_date", DESCENDING)],
+            )
+            normalized = _normalize_date(doc.get("trade_date")) if doc else None
+            if normalized:
+                latest.append(normalized)
+        return max(latest) if latest else None
 
-    async def _load_hs300(
+    async def _load_universe(
         self,
         db,
-        start_date: date,
-        required_date: str,
-    ) -> pd.DataFrame:
+        latest_date: str,
+        start_iso: str,
+        start_compact: str,
+        stock_info: Dict[str, dict],
+    ) -> Dict[str, List[str]]:
+        """Return the raw symbols traded on the latest date, grouped by normalized code."""
+        raw_symbols = await db[QUOTES_COLLECTION].distinct(
+            "symbol",
+            _quotes_filter(
+                start_iso,
+                start_compact,
+                {"trade_date": {"$in": [latest_date, latest_date.replace("-", "")]}},
+            ),
+        )
+        hs300_codes = {_normalize_code(symbol) for symbol in HS300_SYMBOLS}
+        raw_by_code: Dict[str, List[str]] = {}
+        for raw in raw_symbols:
+            if not raw:
+                continue
+            code = _normalize_code(raw)
+            if not code.isdigit() or len(code) != 6 or code in hs300_codes:
+                continue
+            if stock_info and code not in stock_info:
+                continue
+            raw_by_code.setdefault(code, []).append(raw)
+        return raw_by_code
+
+    async def _load_batch_frames(
+        self,
+        db,
+        raw_symbols: List[str],
+        start_iso: str,
+        start_compact: str,
+    ) -> Dict[str, pd.DataFrame]:
+        cursor = db[QUOTES_COLLECTION].find(
+            _quotes_filter(start_iso, start_compact, {"symbol": {"$in": raw_symbols}}),
+            QUOTE_PROJECTION,
+        ).sort([("symbol", ASCENDING), ("trade_date", ASCENDING)])
+        docs = [doc async for doc in cursor]
+        return _collect_frames(docs)
+
+    async def _load_batch_with_retry(
+        self,
+        db,
+        raw_symbols: List[str],
+        start_iso: str,
+        start_compact: str,
+    ) -> Dict[str, pd.DataFrame]:
+        for attempt in range(1, BATCH_RETRY_ATTEMPTS + 1):
+            try:
+                return await self._load_batch_frames(db, raw_symbols, start_iso, start_compact)
+            except PyMongoError as exc:
+                if attempt == BATCH_RETRY_ATTEMPTS:
+                    raise
+                logger.warning("TET 行情分批读取失败，第 %s 次重试: %s", attempt, exc)
+                await asyncio.sleep(5 * attempt)
+        return {}
+
+    async def _load_hs300(self, db, start_date: date, required_date: str) -> pd.DataFrame:
         start_iso = start_date.isoformat()
         start_compact = start_date.strftime("%Y%m%d")
         symbol_filter = {
@@ -122,12 +241,11 @@ class DailyTETPitchService:
                 {"full_symbol": {"$in": list(HS300_SYMBOLS)}},
             ]
         }
-        cursor = db[QUOTES_COLLECTION].aggregate(
-            _quotes_pipeline(start_iso, start_compact, symbol_filter),
-            allowDiskUse=True,
-        )
-        docs = await cursor.to_list(length=None)
-        frame = self._quotes_to_frame(docs, benchmark=True)
+        docs = await db[QUOTES_COLLECTION].find(
+            _quotes_filter(start_iso, start_compact, symbol_filter),
+            QUOTE_PROJECTION,
+        ).sort("trade_date", ASCENDING).to_list(length=None)
+        frame = _quotes_to_frame(docs, benchmark=True)
         if (
             len(frame) >= MIN_HISTORY_BARS
             and _normalize_date(frame.iloc[-1]["trade_date"]) >= required_date
@@ -141,30 +259,6 @@ class DailyTETPitchService:
         ):
             return fallback
         return frame
-
-    @staticmethod
-    def _quotes_to_frame(docs: Iterable[dict], benchmark: bool = False) -> pd.DataFrame:
-        rows = []
-        for doc in docs:
-            trade_date = _normalize_date(doc.get("trade_date"))
-            close = _safe_float(doc.get("close"), default=np.nan)
-            if not trade_date or not np.isfinite(close) or close <= 0:
-                continue
-            row = {
-                "trade_date": pd.to_datetime(trade_date),
-                "close": close,
-            }
-            if not benchmark:
-                row.update({
-                    "open": _safe_float(doc.get("open"), close),
-                    "high": _safe_float(doc.get("high"), close),
-                    "low": _safe_float(doc.get("low"), close),
-                    "vol": _safe_float(doc.get("volume") or doc.get("vol")),
-                })
-            rows.append(row)
-        if not rows:
-            return pd.DataFrame()
-        return pd.DataFrame(rows).drop_duplicates("trade_date").sort_values("trade_date").reset_index(drop=True)
 
     @staticmethod
     def _fetch_hs300_from_provider(start_date: date) -> pd.DataFrame:
@@ -211,14 +305,13 @@ class DailyTETPitchService:
         return pd.DataFrame()
 
     @staticmethod
-    def calculate_recommendations(
+    def score_candidates(
         stock_frames: Dict[str, pd.DataFrame],
         benchmark_frame: pd.DataFrame,
         target_date: str,
         stock_info: Optional[Dict[str, dict]] = None,
-        top_n: int = DEFAULT_TOP_N,
     ) -> List[dict]:
-        """Run the existing TET indicators and return qualifying, ranked stocks."""
+        """Run the existing TET indicators and return every qualifying stock, unranked."""
         candidates: List[dict] = []
         stock_info = stock_info or {}
         benchmark = benchmark_frame.copy(deep=True)
@@ -266,14 +359,31 @@ class DailyTETPitchService:
                 })
             except Exception:
                 logger.debug("TET calculation failed for %s", code, exc_info=True)
+        return candidates
 
+    @staticmethod
+    def rank_candidates(candidates: List[dict], top_n: int = DEFAULT_TOP_N) -> List[dict]:
         candidates.sort(
             key=lambda item: (item["expected_return"], item["timing_indicator"]),
             reverse=True,
         )
-        for rank, record in enumerate(candidates[:top_n], start=1):
+        top = candidates[:top_n]
+        for rank, record in enumerate(top, start=1):
             record["rank"] = rank
-        return candidates[:top_n]
+        return top
+
+    @staticmethod
+    def calculate_recommendations(
+        stock_frames: Dict[str, pd.DataFrame],
+        benchmark_frame: pd.DataFrame,
+        target_date: str,
+        stock_info: Optional[Dict[str, dict]] = None,
+        top_n: int = DEFAULT_TOP_N,
+    ) -> List[dict]:
+        candidates = DailyTETPitchService.score_candidates(
+            stock_frames, benchmark_frame, target_date, stock_info
+        )
+        return DailyTETPitchService.rank_candidates(candidates, top_n)
 
     async def run_daily_generation(self) -> Dict[str, Any]:
         db = get_mongo_db()
@@ -281,24 +391,12 @@ class DailyTETPitchService:
         started_at = datetime.utcnow()
         try:
             start_date = date.today() - timedelta(days=HISTORY_LOOKBACK_DAYS)
-            docs = await self._load_quotes(db, start_date)
-            if not docs:
+            start_iso = start_date.isoformat()
+            start_compact = start_date.strftime("%Y%m%d")
+
+            latest_date = await self._latest_trade_date(db, start_iso, start_compact)
+            if not latest_date:
                 raise RuntimeError("未找到可用于 TET 计算的 A 股日线数据")
-
-            stock_frames: Dict[str, List[dict]] = {}
-            latest_date = None
-            for doc in docs:
-                code = _normalize_code(doc.get("symbol") or doc.get("code"))
-                if not code.isdigit() or len(code) != 6 or code in HS300_SYMBOLS:
-                    continue
-                trade_date = _normalize_date(doc.get("trade_date"))
-                if not trade_date:
-                    continue
-                latest_date = max(latest_date or trade_date, trade_date)
-                stock_frames.setdefault(code, []).append(doc)
-
-            if not stock_frames or not latest_date:
-                raise RuntimeError("日线数据中没有有效的 A 股股票记录")
 
             benchmark_frame = await self._load_hs300(db, start_date, latest_date)
             if (
@@ -318,7 +416,7 @@ class DailyTETPitchService:
                 },
                 {"_id": 0, "code": 1, "name": 1, "stock_name": 1, "industry": 1, "sector": 1, "status": 1},
             )
-            stock_info = {}
+            stock_info: Dict[str, dict] = {}
             async for item in info_cursor:
                 if item.get("status") == "D":
                     continue
@@ -326,19 +424,36 @@ class DailyTETPitchService:
                 if key:
                     stock_info[key] = item
 
-            frames = {
-                code: self._quotes_to_frame(rows)
-                for code, rows in stock_frames.items()
-                if not stock_info or code in stock_info
-            }
-            records = await asyncio.to_thread(
-                self.calculate_recommendations,
-                frames,
-                benchmark_frame,
-                latest_date,
-                stock_info,
-                self.top_n,
-            )
+            raw_by_code = await self._load_universe(db, latest_date, start_iso, start_compact, stock_info)
+            if not raw_by_code:
+                raise RuntimeError("日线数据中没有有效的 A 股股票记录")
+
+            codes = sorted(raw_by_code)
+            total_batches = math.ceil(len(codes) / SYMBOL_BATCH_SIZE)
+            candidates: List[dict] = []
+            universe_count = 0
+            for batch_index in range(total_batches):
+                batch_codes = codes[batch_index * SYMBOL_BATCH_SIZE:(batch_index + 1) * SYMBOL_BATCH_SIZE]
+                raw_symbols = [raw for code in batch_codes for raw in raw_by_code[code]]
+                frames = await self._load_batch_with_retry(db, raw_symbols, start_iso, start_compact)
+                universe_count += len(frames)
+                candidates.extend(await asyncio.to_thread(
+                    self.score_candidates, frames, benchmark_frame, latest_date, stock_info
+                ))
+                await db[STATUS_COLLECTION].update_one(
+                    {"job": "daily_tet_pitch"},
+                    {"$set": {
+                        "job": "daily_tet_pitch",
+                        "date": latest_date,
+                        "status": "running",
+                        "progress": f"{batch_index + 1}/{total_batches}",
+                        "started_at": started_at,
+                    }},
+                    upsert=True,
+                )
+                logger.info("TET 分批计算进度: %s/%s", batch_index + 1, total_batches)
+
+            records = self.rank_candidates(candidates, self.top_n)
 
             now = datetime.utcnow()
             for record in records:
@@ -373,7 +488,7 @@ class DailyTETPitchService:
                 "date": latest_date,
                 "status": "completed",
                 "generated_count": len(records),
-                "universe_count": len(frames),
+                "universe_count": universe_count,
                 "started_at": started_at,
                 "completed_at": datetime.utcnow(),
             }

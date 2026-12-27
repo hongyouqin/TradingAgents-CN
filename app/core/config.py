@@ -368,7 +368,7 @@ class Settings(BaseSettings):
 
     # TET 每日推荐榜
     TET_DAILY_PITCH_SYNC_ENABLED: bool = Field(default=True, description="自动生成每日 TET 推荐榜")
-    TET_DAILY_PITCH_SYNC_CRON: str = Field(default="30 20 * * 1-5", description="每日 TET 推荐榜生成时间（行情同步后）")
+    TET_DAILY_PITCH_SYNC_CRON: str = Field(default="30 20 * * mon-fri", description="每日 TET 推荐榜生成时间（行情同步后）")
 
     # 数据目录配置
     TRADINGAGENTS_DATA_DIR: str = Field(default="./data")
