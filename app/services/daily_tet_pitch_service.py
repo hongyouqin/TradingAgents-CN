@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -24,7 +25,7 @@ HS300_SYMBOLS = ("000300", "000300.SH", "399300", "399300.SZ", "sh000300")
 HISTORY_LOOKBACK_DAYS = 420
 MIN_HISTORY_BARS = 160
 DEFAULT_TOP_N = 100
-SYMBOL_BATCH_SIZE = 100
+SYMBOL_BATCH_SIZE = 20
 BATCH_RETRY_ATTEMPTS = 3
 SOURCE_PRIORITY = {"tushare": 0, "akshare": 1, "baostock": 2}
 ISO_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
@@ -234,15 +235,8 @@ class DailyTETPitchService:
     async def _load_hs300(self, db, start_date: date, required_date: str) -> pd.DataFrame:
         start_iso = start_date.isoformat()
         start_compact = start_date.strftime("%Y%m%d")
-        symbol_filter = {
-            "$or": [
-                {"symbol": {"$in": list(HS300_SYMBOLS)}},
-                {"code": {"$in": list(HS300_SYMBOLS)}},
-                {"full_symbol": {"$in": list(HS300_SYMBOLS)}},
-            ]
-        }
         docs = await db[QUOTES_COLLECTION].find(
-            _quotes_filter(start_iso, start_compact, symbol_filter),
+            _quotes_filter(start_iso, start_compact, {"symbol": {"$in": list(HS300_SYMBOLS)}}),
             QUOTE_PROJECTION,
         ).sort("trade_date", ASCENDING).to_list(length=None)
         frame = _quotes_to_frame(docs, benchmark=True)
@@ -364,7 +358,7 @@ class DailyTETPitchService:
     @staticmethod
     def rank_candidates(candidates: List[dict], top_n: int = DEFAULT_TOP_N) -> List[dict]:
         candidates.sort(
-            key=lambda item: (item["expected_return"], item["timing_indicator"]),
+            key=lambda item: (item["anchored_trend_score"], item["timing_indicator"]),
             reverse=True,
         )
         top = candidates[:top_n]
@@ -430,9 +424,11 @@ class DailyTETPitchService:
 
             codes = sorted(raw_by_code)
             total_batches = math.ceil(len(codes) / SYMBOL_BATCH_SIZE)
+            logger.info("TET 最新交易日 %s，待计算股票 %s 只，共 %s 批", latest_date, len(codes), total_batches)
             candidates: List[dict] = []
             universe_count = 0
             for batch_index in range(total_batches):
+                batch_started = time.monotonic()
                 batch_codes = codes[batch_index * SYMBOL_BATCH_SIZE:(batch_index + 1) * SYMBOL_BATCH_SIZE]
                 raw_symbols = [raw for code in batch_codes for raw in raw_by_code[code]]
                 frames = await self._load_batch_with_retry(db, raw_symbols, start_iso, start_compact)
@@ -451,7 +447,12 @@ class DailyTETPitchService:
                     }},
                     upsert=True,
                 )
-                logger.info("TET 分批计算进度: %s/%s", batch_index + 1, total_batches)
+                logger.info(
+                    "TET 分批计算进度: %s/%s，耗时 %.1fs",
+                    batch_index + 1,
+                    total_batches,
+                    time.monotonic() - batch_started,
+                )
 
             records = self.rank_candidates(candidates, self.top_n)
 

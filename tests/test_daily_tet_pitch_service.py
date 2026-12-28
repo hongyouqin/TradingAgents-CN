@@ -80,9 +80,9 @@ def test_calculate_recommendations_applies_tet_thresholds_and_top_n(monkeypatch)
     assert all(item["buy_signal"] == 1 for item in results)
 
 
-def test_rank_candidates_ranks_across_batches():
-    first_batch = [{"stock_code": "000001", "expected_return": 0.1, "timing_indicator": 1.0}]
-    second_batch = [{"stock_code": "000002", "expected_return": 0.3, "timing_indicator": 1.1}]
+def test_rank_candidates_ranks_by_anchored_trend_across_batches():
+    first_batch = [{"stock_code": "000001", "anchored_trend_score": 0.3, "timing_indicator": 1.0}]
+    second_batch = [{"stock_code": "000002", "anchored_trend_score": 0.5, "timing_indicator": 1.1}]
 
     ranked = pitch_service.DailyTETPitchService.rank_candidates(first_batch + second_batch, top_n=1)
 
